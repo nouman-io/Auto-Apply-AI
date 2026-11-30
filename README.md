@@ -1,10 +1,44 @@
-# Auto-Apply AI
+<p align="center">
+  <img src="docs/assets/readme-banner.svg" alt="Auto-Apply AI — Your next chapter starts here. Discover, match, prepare and track." width="100%" />
+</p>
 
-A career workspace that helps candidates discover relevant jobs, prepare truthful applications, submit through supported channels, and track verified outcomes.
+<p align="center">
+  <strong>Discover your fit. Prepare with confidence. Track what matters.</strong><br />
+  An intelligent career workspace for relevant opportunities and thoughtful applications.
+</p>
 
-**Product ambition:** build a trusted career platform where success means more relevant interviews per candidate, rather than more applications sent. Becoming a large business is an ambition, not a promised outcome.
+<p align="center">
+  <img src="https://img.shields.io/badge/Next.js-16-111827?style=flat-square&amp;logo=nextdotjs&amp;logoColor=white" alt="Next.js 16" />
+  <img src="https://img.shields.io/badge/FastAPI-Python-009688?style=flat-square&amp;logo=fastapi&amp;logoColor=white" alt="FastAPI backend" />
+  <img src="https://img.shields.io/badge/PostgreSQL-Target_database-4169E1?style=flat-square&amp;logo=postgresql&amp;logoColor=white" alt="PostgreSQL target database" />
+  <img src="https://img.shields.io/badge/Redis-Planned_queue-DC382D?style=flat-square&amp;logo=redis&amp;logoColor=white" alt="Redis planned queue" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-A78BFA?style=flat-square" alt="MIT license" /></a>
+</p>
 
-**Document status:** proposed system design and development blueprint, dated 2026-11-30. The target architecture below is not implemented yet. Module boundaries and milestone criteria are a draft for review before implementation.
+<p align="center">
+  <a href="#1-product-direction"><strong>Vision</strong></a> &nbsp;·&nbsp;
+  <a href="#4-target-architecture"><strong>Architecture</strong></a> &nbsp;·&nbsp;
+  <a href="#12-delivery-roadmap-and-release-gates"><strong>Roadmap</strong></a> &nbsp;·&nbsp;
+  <a href="#13-development-and-verification"><strong>Quick start</strong></a> &nbsp;·&nbsp;
+  <a href="CONTRIBUTING.md"><strong>Contribute</strong></a>
+</p>
+
+---
+
+| 🔎 Discover | 🧠 Match | ✍️ Prepare | 📬 Apply & track |
+| :--- | :--- | :--- | :--- |
+| Opportunities from supported sources | Explainable fit and eligibility | Resume-grounded application drafts | Supported submission channels and clear history |
+
+> **🚧 Building in the open** — This repository contains an early implementation and a proposed system blueprint. Capabilities below include planned work; see [current evidence and gaps](#2-current-repository-evidence-and-gaps) for implementation status. Blueprint updated **November 30, 2026**.
+
+<details>
+<summary><strong>Our product ambition</strong></summary>
+
+Build a trusted career platform where success means more relevant interviews per candidate. Becoming a large business is an ambition, not a promised outcome. The target architecture is a proposal; module boundaries and milestone criteria remain a draft for review before implementation.
+
+</details>
+
+---
 
 ## 1. Product direction
 
