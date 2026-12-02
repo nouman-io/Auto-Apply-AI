@@ -105,3 +105,24 @@ yarn-error.log*
 .Trashes
 ehthumbs.db
 Thumbs.db
+
+# Private connector sessions
+.private/
+
+# Keep frontend source helpers (the generic Python lib rule must not hide these)
+!frontend/src/app/lib/
+!frontend/src/app/lib/**
+
+# Local agent state, credentials, issue workspace and temporary output
+.agents/
+.codex/
+.aws/
+.scratch/
+*.log
+*.tmp
+*.temp
+*.bak
+tmp/
+temp/
+playwright-report/
+test-results/
