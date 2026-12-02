@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useState, useEffect } from "react";
+import { runTask } from "../task-api";
 import { apiJson } from "../lib/api";
 import { BrandLogo, Icon } from "../lib/brand-logos";
 import { WorkspaceSettings } from "../types";
@@ -25,7 +26,7 @@ const ACCOUNT_COPY: Record<string, { emailPlaceholder: string; passwordPlacehold
   linkedin: {
     emailPlaceholder: "LinkedIn account email",
     passwordPlaceholder: "LinkedIn password",
-    note: "Sign in with your LinkedIn email & password so AutoApply can open LinkedIn jobs inside an authenticated session.",
+    note: "Use Browser Sign-In to complete LinkedIn login and any verification. After connection, the sign-in window returns to Plugins. Email/password sign-in is also available.",
     passwordRequired: true,
   },
   indeed: {
@@ -171,14 +172,13 @@ export default function PluginModal({ plugin, settings, onClose, onUpdated, noti
     }
     setSaving(true);
     try {
-      const res = await apiJson<{ message: string }>(`/api/v1/users/connectors/${plugin.id}/connect`, {
-        method: "POST",
-        body: JSON.stringify({
-          email: accountEmail.trim(),
-          password: accountPassword,
-          interactive,
-        }),
-      });
+      const credentials = { email: accountEmail.trim(), password: accountPassword, interactive };
+      const res = plugin.id === "linkedin"
+        ? await runTask<{ message: string }>("/api/v1/users/connectors/linkedin/start", credentials)
+        : await apiJson<{ message: string }>(`/api/v1/users/connectors/${plugin.id}/connect`, {
+            method: "POST", body: JSON.stringify(credentials),
+          });
+      setAccountPassword("");
       await onUpdated();
       syncShell();
       notify(res.message || `${plugin.name} signed in and connected.`);
@@ -374,6 +374,8 @@ export default function PluginModal({ plugin, settings, onClose, onUpdated, noti
                   </div>
                 </div>
 
+                {saving && isAccountConnector && <p role="status" className="text-xs text-sky-300">Waiting for sign-in. Complete any verification in the browser window; this page will update automatically.</p>}
+
                 {authError && (
                   <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200 leading-relaxed">
                     {authError}
@@ -515,7 +517,7 @@ export default function PluginModal({ plugin, settings, onClose, onUpdated, noti
                     type="email"
                     value={gmailEmail}
                     onChange={(e) => setGmailEmail(e.target.value)}
-                    placeholder="your@gmail.com"
+                    placeholder="you@example.com"
                     className="w-full field rounded-lg px-3 py-2 text-xs"
                     required
                   />

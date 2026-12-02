@@ -36,6 +36,7 @@ class Settings(BaseSettings):
     # Frontend / integration
     FRONTEND_BASE_URL: str = "http://localhost:3000"
     UPLOAD_DIR: str = "uploads"
+    CONNECTOR_SESSION_DIR: str = ".private/connector-sessions"
     MAX_UPLOAD_SIZE_MB: int = 10
 
     # CORS & hosts

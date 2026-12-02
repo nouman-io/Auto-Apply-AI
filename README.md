@@ -81,7 +81,7 @@ The initial audit used an isolated temporary database and did not send real emai
 | History/notifications | Models and API paths exist | End-to-end application outcome verification |
 | Frontend | TypeScript check passed | Lint reported 13 errors and 2 warnings during audit |
 | Production build | Attempted | Blocked by Google Fonts network fetch in audit environment |
-| Automated tests | No project test suite found | Establish meaningful unit, integration and browser coverage |
+| Automated tests | Resume/LinkedIn search unit, API and browser fixture checks added | Expand coverage to submissions and production workflows |
 
 **Public deployment blockers:** authentication currently resolves a default workspace user; the authentication router is not mounted; uploaded files are public; integration secrets are stored as plain strings; browser apply marks success after clicking submit; daily quota and duplicate checks are not concurrency-safe. Batch application currently ranks all available jobs without enforcing a minimum match threshold.
 
@@ -419,7 +419,7 @@ npm --prefix frontend run lint
 npm --prefix frontend run build
 ```
 
-The audit found lint failures and a build blocked by external font fetching. These must be resolved and rerun. No backend test command or browser test command is currently configured.
+The audit found lint failures and a build blocked by external font fetching. These must be resolved and rerun. Resume/LinkedIn search checks and their commands are documented in [the search guide](docs/linkedin-search.md). Broader workflow test coverage remains planned.
 
 ### Testing strategy to implement
 
@@ -447,5 +447,7 @@ Production releases require passing CI, migration compatibility, deployment heal
 - Choose hosting, worker framework, storage, encryption and monitoring providers within a documented budget.
 - Choose initial email/ATS integrations after provider access and end-to-end sandbox validation.
 - Set retention periods, support expectations, pricing and payment provider before public/paid launch.
+
+**Resume/LinkedIn search:** Find Jobs now asks which candidate source to use. See [usage, tests and live-validation limits](docs/linkedin-search.md).
 
 **Next execution milestone: M0 — Safe foundation.** This README defines the proposed direction; milestone implementation requires its own reviewed module specification and measurable completion evidence.

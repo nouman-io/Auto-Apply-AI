@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 from src.app.db.models import JobFound, Profile, UserSettings, UserJobMatch
 from src.app.services.email_extractor import extract_emails_from_text, select_best_hiring_email
 from src.app.services.matching.matcher import MatchingEngine
+from src.app.services.search.candidate import SearchBasis, resolve_candidate
 from src.app.services.search.linkedin import LinkedInProvider
 from src.app.services.search.indeed import IndeedProvider
 from src.app.services.search.google import GoogleJobsProvider
@@ -245,6 +246,7 @@ class SearchAggregator:
         user_id: str,
         explicit_query: Optional[str] = None,
         explicit_country: Optional[str] = None,
+        search_basis: SearchBasis = "resume",
     ) -> Dict[str, Any]:
         """
         Full whiteboard pipeline:
@@ -255,7 +257,8 @@ class SearchAggregator:
         profile = db.query(Profile).filter(Profile.user_id == user_id).first()
         user_settings = db.query(UserSettings).filter(UserSettings.user_id == user_id).first()
 
-        queries = build_resume_guided_queries(profile, user_settings, explicit_query=explicit_query)
+        profile, matching_settings = await resolve_candidate(search_basis, profile, user_settings)
+        queries = build_resume_guided_queries(profile, matching_settings, explicit_query=explicit_query)
         if explicit_country:
             countries = [explicit_country.lower()]
         else:
@@ -286,9 +289,12 @@ class SearchAggregator:
         scored_count = 0
 
         for job in jobs_to_score:
-            eval_res = await matcher.evaluate_job_match(db=db, user_id=user_id, job_id=job.id)
+            eval_res = await matcher.evaluate_job_match(
+                db=db, user_id=user_id, job_id=job.id,
+                candidate_profile=profile, candidate_settings=matching_settings,
+            )
             score_pct = eval_res["score_pct"]
-            reasons = eval_res["reasons"]
+            reasons = [f"Matched using {search_basis} profile.", *eval_res["reasons"]]
 
             existing_match = (
                 db.query(UserJobMatch)
@@ -319,6 +325,7 @@ class SearchAggregator:
         return {
             "new_opportunities_found": total_new,
             "total_scored": scored_count,
+            "search_basis": search_basis,
             "queries_used": queries,
             "countries_used": countries[:2],
             "source_status": merged_sources,

@@ -1,4 +1,5 @@
 import json
+import asyncio
 import logging
 import re
 from typing import List, Dict, Any
@@ -38,15 +39,15 @@ def _extract_job_detail_keywords(job_details: str, target_roles: List[str]) -> L
 
 
 class MatchingEngine:
-    async def evaluate_job_match(self, db: Session, user_id: str, job_id: int) -> dict:
+    async def evaluate_job_match(self, db: Session, user_id: str, job_id: int, *, candidate_profile=None, candidate_settings=None) -> dict:
         """
         Evaluate a job against user's resume details, projects, job details, and constraints.
         Returns {is_match, score (0.0-1.0), score_pct (0-100), reasons}.
         """
         reasons: List[str] = []
 
-        profile = db.query(Profile).filter(Profile.user_id == user_id).first()
-        user_settings = db.query(UserSettings).filter(UserSettings.user_id == user_id).first()
+        profile = candidate_profile if candidate_profile is not None else db.query(Profile).filter(Profile.user_id == user_id).first()
+        user_settings = candidate_settings if candidate_settings is not None else db.query(UserSettings).filter(UserSettings.user_id == user_id).first()
         job = db.query(JobFound).filter(JobFound.id == job_id).first()
 
         if not job:
@@ -160,7 +161,7 @@ Candidate Profile & Projects:
 Return ONLY raw JSON:
 {{"score": 0.85, "reason": "One short sentence explaining alignment with candidate projects and skills."}}
 """
-                llm_res = call_llm_json(
+                llm_res = await asyncio.to_thread(call_llm_json,
                     system_prompt="You are a technical recruiter AI. Output ONLY valid raw JSON.",
                     user_prompt=prompt,
                     llm_config=llm_cfg,

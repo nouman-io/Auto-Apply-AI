@@ -11,6 +11,7 @@ from fastapi.responses import JSONResponse
 
 from src.app.core.config import settings
 from src.app.api.users import router as users_router
+from src.app.api.tasks import router as tasks_router
 from src.app.api.resumes import router as resumes_router
 from src.app.api.search import router as search_router
 from src.app.api.applications import router as applications_router
@@ -83,6 +84,7 @@ os.makedirs(upload_dir, exist_ok=True)
 app.mount("/uploads", StaticFiles(directory=upload_dir), name="uploads")
 
 app.include_router(users_router, prefix="/api/v1")
+app.include_router(tasks_router, prefix="/api/v1")
 app.include_router(resumes_router, prefix="/api/v1")
 app.include_router(search_router, prefix="/api/v1")
 app.include_router(applications_router, prefix="/api/v1")

@@ -4,10 +4,13 @@ from fastapi import APIRouter, Depends, HTTPException, status, Query
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from src.app.db.database import get_db
+from src.app.db.database import get_db, SessionLocal
+from src.app.services.local_tasks import start_task
+from types import SimpleNamespace
 from src.app.core.security import get_current_user
 from src.app.db.models import JobFound, User, UserJobMatch, Application
 from src.app.services.search.aggregator import SearchAggregator
+from src.app.services.search.candidate import SearchBasis
 
 logger = logging.getLogger(__name__)
 
@@ -15,8 +18,18 @@ router = APIRouter(prefix="/search", tags=["search"])
 
 
 class TriggerSearchRequest(BaseModel):
+    search_basis: SearchBasis = Field(..., description="Choose resume or linkedin before searching.")
     query: Optional[str] = Field(None, description="Optional override query; defaults to resume details, projects, and job details.")
     country: Optional[str] = Field(None, description="Optional country code (e.g. us, gb, de).")
+
+
+@router.post("/start", status_code=202)
+async def start_search(payload: TriggerSearchRequest, current_user: User = Depends(get_current_user)):
+    user_id = current_user.id
+    async def work():
+        with SessionLocal() as db:
+            return await trigger_search(payload, SimpleNamespace(id=user_id), db)
+    return start_task(user_id, "search", work)
 
 
 @router.post("/trigger")
@@ -36,11 +49,12 @@ async def trigger_search(
             user_id=current_user.id,
             explicit_query=payload.query,
             explicit_country=payload.country,
+            search_basis=payload.search_basis,
         )
         source_names = ", ".join(result.get("source_status", {}).keys())
         msg = (
             f"Scanned {source_names}: {result['new_opportunities_found']} new jobs found, "
-            f"{result['total_scored']} jobs matched to your resume."
+            f"{result['total_scored']} jobs matched using your {payload.search_basis} profile."
             if source_names
             else "No job connectors are enabled yet. Connect your sources in Plugins first."
         )

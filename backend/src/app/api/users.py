@@ -3,12 +3,15 @@ from pydantic import BaseModel
 from typing import Optional, List, Union
 from sqlalchemy.orm import Session
 
-from src.app.db.database import get_db
+from src.app.db.database import get_db, SessionLocal
+from src.app.services.local_tasks import start_task
+from types import SimpleNamespace
 from src.app.core.config import settings as app_settings
 from src.app.core.security import get_current_user
 from src.app.db.models import User, Profile, UserSettings
 from src.app.services.search.connector_auth import (
     connect_linkedin,
+    return_to_plugins,
     connect_indeed,
     disconnect_session,
 )
@@ -188,6 +191,15 @@ def update_user_settings(
     return {"status": "success", "message": "API keys and integration settings saved successfully!"}
 
 
+@router.post("/connectors/linkedin/start", status_code=202)
+async def start_linkedin_connection(payload: LinkedInConnectRequest, current_user: User = Depends(get_current_user)):
+    user_id = current_user.id
+    async def work():
+        with SessionLocal() as db:
+            return await connect_linkedin_connector(payload, SimpleNamespace(id=user_id), db)
+    return start_task(user_id, "linkedin-connect", work)
+
+
 @router.post("/connectors/linkedin/connect")
 async def connect_linkedin_connector(
     payload: LinkedInConnectRequest,
@@ -203,6 +215,7 @@ async def connect_linkedin_connector(
         email=payload.email.strip(),
         password=payload.password,
         interactive=payload.interactive,
+        return_url=f"{app_settings.FRONTEND_BASE_URL.rstrip('/')}/plugins?linkedin_connected=true",
     )
     if not res.get("success"):
         raise HTTPException(status_code=400, detail=res.get("error", "LinkedIn sign-in failed."))
@@ -215,14 +228,21 @@ async def connect_linkedin_connector(
     u_set.is_linkedin_connected = True
     if payload.email.strip():
         u_set.linkedin_email = payload.email.strip()
-    if payload.password:
-        u_set.linkedin_password = payload.password
+    u_set.linkedin_password = None  # Browser session is sufficient; do not retain the password.
     u_set.linkedin_session_path = res.get("session_path")
     current_enabled = list(u_set.enabled_connectors or [])
     if "linkedin" not in current_enabled:
         current_enabled.append("linkedin")
     u_set.enabled_connectors = current_enabled
-    db.commit()
+    try:
+        db.commit()
+    except Exception:
+        handles = res.pop("return_browser", None)
+        if handles:
+            await handles[0].close()
+            await handles[1].stop()
+        raise
+    await return_to_plugins(res, f"{app_settings.FRONTEND_BASE_URL.rstrip('/')}/plugins?linkedin_connected=true")
 
     return {"status": "connected", "message": res.get("message", "LinkedIn connected.")}
 

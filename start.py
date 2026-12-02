@@ -67,7 +67,7 @@ def start_frontend():
     """Start the Next.js frontend server."""
     print("🚀 Starting frontend server on http://localhost:3000 ...")
     return subprocess.Popen(
-        "npm run dev",
+        "npm run dev -- --hostname 0.0.0.0 --port 3000",
         cwd=FRONTEND_DIR,
         shell=True
     )
@@ -88,6 +88,12 @@ def main():
     print("⏳ Waiting for frontend to start...")
     time.sleep(5)
     
+    for name, proc in (("Backend", backend_proc), ("Frontend", frontend_proc)):
+        if proc.poll() is not None:
+            backend_proc.terminate()
+            frontend_proc.terminate()
+            raise RuntimeError(f"{name} failed to start. Check the terminal output above.")
+
     # 3. Open browser
     print("🌐 Opening browser...")
     webbrowser.open("http://localhost:3000")

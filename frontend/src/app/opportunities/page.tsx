@@ -5,7 +5,9 @@ import Link from "next/link";
 import AppShell from "../components/AppShell";
 import { ApplyModal, ApplyProgressCard } from "../components/ApplyModal";
 import JobDrawer from "../components/JobDrawer";
+import SearchBasisDialog, { SearchBasis } from "../components/SearchBasisDialog";
 import { apiJson } from "../lib/api";
+import { runTask } from "../task-api";
 import { BrandLogo, Icon } from "../lib/brand-logos";
 import { DAILY_APPLY_MAX, JOB_SOURCES } from "../constants";
 import { Job, ProfileData, WorkspaceSettings } from "../types";
@@ -30,6 +32,8 @@ export default function OpportunitiesPage() {
 
   const [loading, setLoading] = useState(true);
   const [scanning, setScanning] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
   const [applyingId, setApplyingId] = useState<number | null>(null);
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [mobileOpen, setMobileOpen] = useState(false);
@@ -124,21 +128,20 @@ export default function OpportunitiesPage() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [filtered, activeJob?.id, applyOpen]);
 
-  const handleScan = async () => {
+  const handleScan = async (basis: SearchBasis) => {
     setScanning(true);
+    setSearchError(null);
     try {
-      const res = await apiJson<{
+      const res = await runTask<{
         message: string;
         source_status?: Record<string, SourceScanReport>;
-      }>("/api/v1/search/trigger", {
-        method: "POST",
-        body: JSON.stringify({}),
-      });
+      }>("/api/v1/search/start", { search_basis: basis });
       if (res.source_status) setScanReport(res.source_status);
       notify(res.message);
+      setSearchOpen(false);
       await loadData();
     } catch (err: unknown) {
-      notify(err instanceof Error ? err.message : "Scan failed", "error");
+      setSearchError(err instanceof Error ? err.message : "Scan failed");
     } finally {
       setScanning(false);
     }
@@ -182,12 +185,12 @@ export default function OpportunitiesPage() {
   return (
     <AppShell
       title="Jobs Portal"
-      subtitle="Live roles ranked against your resume, projects, and target focus"
+      subtitle="Find roles using your resume or connected LinkedIn profile"
       toast={toast}
       actions={
         <div className="flex items-center gap-2">
           <button
-            onClick={handleScan}
+            onClick={() => { setSearchError(null); setSearchOpen(true); }}
             disabled={scanning}
             className="h-8 px-3 rounded-lg border border-white/10 bg-[#12141b] hover:bg-[#171a23] text-xs font-medium text-zinc-200 inline-flex items-center gap-1.5 disabled:opacity-50"
           >
@@ -353,7 +356,7 @@ export default function OpportunitiesPage() {
                 Open Plugins &amp; Connectors →
               </Link>
             ) : (
-              <button onClick={handleScan} disabled={scanning} className="px-4 py-2 rounded-lg bg-white text-black text-xs font-semibold">
+              <button onClick={() => { setSearchError(null); setSearchOpen(true); }} disabled={scanning} className="px-4 py-2 rounded-lg bg-white text-black text-xs font-semibold">
                 {scanning ? "Scanning..." : "Scan Connected Sources"}
               </button>
             )}
@@ -430,6 +433,15 @@ export default function OpportunitiesPage() {
           </div>
         )}
       </div>
+
+      {searchOpen && <SearchBasisDialog
+        hasResume={Boolean(profile)}
+        hasLinkedIn={Boolean(settings?.is_linkedin_connected)}
+        searching={scanning}
+        error={searchError}
+        onClose={() => setSearchOpen(false)}
+        onSearch={handleScan}
+      />}
 
       <ApplyModal
         open={applyOpen}

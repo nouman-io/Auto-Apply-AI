@@ -116,11 +116,16 @@ export default function PluginsPage() {
     const params = new URLSearchParams(window.location.search);
     const openId = params.get("open");
     const gmailConnected = params.get("gmail_connected");
+    const linkedinConnected = params.get("linkedin_connected");
     const gmailError = params.get("gmail_error");
 
     if (openId) {
       const target = PLUGINS.find((p) => p.id === openId);
       if (target) setActivePlugin(target);
+    }
+    if (linkedinConnected === "true") {
+      notify("LinkedIn connected. You can now find jobs using your profile.");
+      loadSettings();
     }
     if (gmailConnected === "true") {
       notify("Gmail connected via Google OAuth.");
@@ -128,7 +133,7 @@ export default function PluginsPage() {
     } else if (gmailError) {
       notify(gmailError, "error");
     }
-    if (openId || gmailConnected || gmailError) {
+    if (openId || gmailConnected || gmailError || linkedinConnected) {
       window.history.replaceState({}, "", "/plugins");
     }
 

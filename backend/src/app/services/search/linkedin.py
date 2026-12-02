@@ -50,12 +50,20 @@ class LinkedInProvider(BaseSearchProvider):
         """Inspect live LinkedIn jobs using the user's authenticated Playwright session."""
         location = COUNTRY_NAMES.get((country or "us").lower(), country or "United States")
 
-        if session_path and os.path.exists(session_path) and HAS_PLAYWRIGHT:
-            auth_results = await self._search_authenticated(query, location, country, limit, session_path)
-            if auth_results is not None:
-                return auth_results
-
-        return await self._search_guest(query, location, country, limit)
+        if not session_path or not os.path.isfile(session_path) or not HAS_PLAYWRIGHT:
+            self.last_status = {
+                "source": self.source_name, "status": "auth_required", "count": 0,
+                "detail": "Reconnect LinkedIn in Plugins; an authenticated browser session is required.",
+            }
+            return []
+        results = await self._search_authenticated(query, location, country, limit, session_path)
+        if results is None:
+            self.last_status = {
+                "source": self.source_name, "status": "error", "count": 0,
+                "detail": "LinkedIn search failed. Try again or reconnect in Plugins.",
+            }
+            return []
+        return results
 
     async def _search_authenticated(
         self, query: str, location: str, country: str, limit: int, session_path: str
