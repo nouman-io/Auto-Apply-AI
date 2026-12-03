@@ -1,207 +1,199 @@
-import os
-import uuid
+import ipaddress
 import logging
-try:
-    from playwright.async_api import async_playwright
-    HAS_PLAYWRIGHT = True
-except ImportError:
-    async_playwright = None
-    HAS_PLAYWRIGHT = False
+import os
+import re
+import uuid
+from urllib.parse import urlparse
+
+from playwright.async_api import async_playwright
 from src.app.core.config import settings
+from src.app.services.local_tasks import report_progress
 
 logger = logging.getLogger(__name__)
 
 
+def is_linkedin_url(url: str) -> bool:
+    host = (urlparse(url).hostname or '').lower()
+    return host == 'linkedin.com' or host.endswith('.linkedin.com')
+
+
+def confirmed_submission(text: str) -> bool:
+    return bool(re.search(r'\b(application (?:was |has been )?(?:sent|submitted|received)|thank you for applying)\b', text, re.I))
+
+
+def handoff_url(url: str) -> str | None:
+    parsed = urlparse(url)
+    host = (parsed.hostname or '').lower()
+    if parsed.scheme != 'https' or not host or parsed.username or parsed.password or host == 'localhost' or host.endswith('.local'):
+        return None
+    try:
+        if not ipaddress.ip_address(host).is_global:
+            return None
+    except ValueError:
+        pass
+    return url
+
+
 class FormFillerService:
     def __init__(self):
-        self.screenshot_dir = os.path.abspath(os.path.join(settings.UPLOAD_DIR, "screenshots"))
+        self.screenshot_dir = os.path.abspath(os.path.join(settings.UPLOAD_DIR, 'screenshots'))
         os.makedirs(self.screenshot_dir, exist_ok=True)
 
-    async def auto_fill_application(
-        self,
-        application_url: str,
-        candidate_info: dict,
-        resume_path: str = None,
-        cover_letter_content: str = None,
-        storage_state_path: str = None,
-    ) -> dict:
-        """
-        Launch Playwright headless Chromium, open the web application form,
-        fill candidate fields and upload resume, take screenshots, and submit.
-        Reports failure honestly if blocked by login/CAPTCHA or if no application form/submit button exists.
-        """
-        logger.info(f"Launching Playwright form filler for URL: {application_url}")
+    async def _visible(self, scope, selector):
+        matches = scope.locator(selector)
+        for index in range(await matches.count()):
+            candidate = matches.nth(index)
+            if await candidate.is_visible():
+                return candidate
+        return None
 
-        full_name = (candidate_info.get("name") or "").strip()
-        name_parts = full_name.split()
-        first_name = name_parts[0] if name_parts else ""
-        last_name = " ".join(name_parts[1:]) if len(name_parts) > 1 else ""
+    async def _fill_known_fields(self, scope, candidate, resume_path, cover_letter):
+        name_parts = (candidate.get('name') or '').split()
+        count = 0
+        for field in await scope.locator('input, textarea').all():
+            kind = (await field.get_attribute('type') or '').lower()
+            if kind == 'file':
+                label = await field.evaluate("el => Array.from(el.labels || []).map(l => l.innerText).join(' ')")
+                hints = ' '.join([(await field.get_attribute(key) or '') for key in ('name', 'id', 'aria-label')]) + ' ' + label
+                if resume_path and os.path.isfile(resume_path) and any(word in hints.lower() for word in ('resume', 'cv')):
+                    await field.set_input_files(resume_path)
+                    count += 1
+                continue
+            if kind in ('hidden', 'checkbox', 'radio', 'submit', 'button') or not await field.is_visible():
+                continue
+            # Read the associated label without interpolating untrusted IDs into selectors.
+            label = await field.evaluate("el => Array.from(el.labels || []).map(l => l.innerText).join(' ')")
+            attrs = [(await field.get_attribute(key) or '') for key in ('name', 'id', 'placeholder', 'aria-label')]
+            hint = (' '.join(attrs) + ' ' + label).lower()
+            value = None
+            if 'first' in hint and 'name' in hint:
+                value = name_parts[0] if name_parts else None
+            elif 'last' in hint and 'name' in hint:
+                value = ' '.join(name_parts[1:])
+            elif ('name' in hint and not any(word in hint for word in ('company', 'employer', 'username'))):
+                value = candidate.get('name')
+            elif kind == 'email' or 'email' in hint:
+                value = candidate.get('email')
+            elif kind == 'tel' or 'phone' in hint or 'mobile' in hint:
+                value = candidate.get('phone')
+            elif 'linkedin' in hint:
+                value = candidate.get('linkedin')
+            elif 'github' in hint:
+                value = candidate.get('github')
+            elif 'portfolio' in hint or 'website' in hint:
+                value = candidate.get('portfolio')
+            elif 'cover' in hint and 'letter' in hint:
+                value = cover_letter
+            if value and not (await field.input_value()).strip():
+                await field.fill(value)
+                count += 1
+        return count
 
-        result = {
-            "success": False,
-            "screenshot_path": None,
-            "error_message": None,
-        }
+    async def _needs_answers(self, scope):
+        return await scope.locator('input, select, textarea').evaluate_all('''fields => fields.some(el => {
+            if (el.type === 'hidden' || el.disabled) return false;
+            const visible = el.type === 'file' || el.getClientRects().length > 0;
+            const required = el.required || el.getAttribute('aria-required') === 'true';
+            return visible && required && (!el.checkValidity() || !el.value.trim());
+        })''') or bool(await scope.locator('[aria-invalid="true"], .artdeco-inline-feedback--error').count())
 
-        if not application_url:
-            result["error_message"] = "No web application URL provided."
+    async def auto_fill_application(self, application_url, candidate_info, resume_path=None,
+                                    cover_letter_content=None, storage_state_path=None):
+        result = {'success': False, 'status': 'action_required', 'action_required': True,
+                  'screenshot_path': None, 'error_message': None, 'handoff_url': handoff_url(application_url or '')}
+        if not handoff_url(application_url or ''):
+            result['error_message'] = 'A supported public HTTPS application URL is required.'
             return result
-
-        if not HAS_PLAYWRIGHT:
-            result["error_message"] = "Playwright library is not installed on the server."
+        linkedin = is_linkedin_url(application_url)
+        if linkedin and (not storage_state_path or not os.path.isfile(storage_state_path)):
+            result['error_message'] = 'Reconnect LinkedIn in Plugins before using Easy Apply.'
             return result
-
-        async with async_playwright() as p:
+        async with async_playwright() as playwright:
             browser = None
+            submitted = False
             try:
-                browser = await p.chromium.launch(
-                    headless=settings.PLAYWRIGHT_HEADLESS,
-                    timeout=settings.PLAYWRIGHT_TIMEOUT,
-                )
-                ctx_kwargs = {"viewport": {"width": 1280, "height": 900}}
-                if storage_state_path and os.path.exists(storage_state_path):
-                    ctx_kwargs["storage_state"] = storage_state_path
-                context = await browser.new_context(**ctx_kwargs)
+                browser = await playwright.chromium.launch(headless=settings.PLAYWRIGHT_HEADLESS, timeout=settings.PLAYWRIGHT_TIMEOUT)
+                options = {'viewport': {'width': 1280, 'height': 900}}
+                if storage_state_path and os.path.isfile(storage_state_path):
+                    options['storage_state'] = storage_state_path
+                context = await browser.new_context(**options)
                 page = await context.new_page()
-
-                await page.goto(application_url, timeout=settings.PLAYWRIGHT_TIMEOUT, wait_until="domcontentloaded")
-                await page.wait_for_timeout(1500)
-
-                page_text = (await page.inner_text("body") or "").lower()
-                if any(marker in page_text for marker in ("verify you are human", "captcha", "sign in to apply", "log in to apply")):
-                    screenshot_filename = f"{uuid.uuid4()}.png"
-                    screenshot_path = os.path.join(self.screenshot_dir, screenshot_filename)
-                    await page.screenshot(path=screenshot_path)
-                    result["screenshot_path"] = f"/uploads/screenshots/{screenshot_filename}"
-                    result["error_message"] = "Web portal requires login or CAPTCHA verification."
+                report_progress('opening', 'Opening the application page')
+                await page.goto(application_url, wait_until='domcontentloaded', timeout=settings.PLAYWRIGHT_TIMEOUT)
+                await page.wait_for_timeout(1000)
+                path = urlparse(page.url).path.lower()
+                if any(marker in path for marker in ('/login', '/checkpoint', '/challenge', '/authwall')) or await page.locator('iframe[src*="captcha"]').count():
+                    result['error_message'] = 'The job portal needs sign-in or security verification. Open the posting to continue manually.'
                     return result
-
-                # Click an "Apply" trigger button first if the listing page opens a form modal/section
-                apply_triggers = [
-                    "a:has-text('Apply for this job')",
-                    "button:has-text('Apply for this job')",
-                    "a:has-text('Apply now')",
-                    "button:has-text('Apply now')",
-                ]
-                for trig in apply_triggers:
-                    elem = await page.query_selector(trig)
-                    if elem:
-                        try:
-                            await elem.click(timeout=3000)
-                            await page.wait_for_timeout(1200)
-                        except Exception:
-                            pass
-                        break
-
-                filled_fields = 0
-                inputs = await page.query_selector_all("input")
-                for inp in inputs:
-                    if not await inp.is_visible():
-                        continue
-                    name_attr = (await inp.get_attribute("name") or "").lower()
-                    id_attr = (await inp.get_attribute("id") or "").lower()
-                    placeholder_attr = (await inp.get_attribute("placeholder") or "").lower()
-                    type_attr = (await inp.get_attribute("type") or "").lower()
-                    aria_label = (await inp.get_attribute("aria-label") or "").lower()
-
-                    label_text = ""
-                    if id_attr:
-                        label_elem = await page.query_selector(f"label[for='{id_attr}']")
-                        if label_elem:
-                            label_text = (await label_elem.inner_text() or "").lower()
-
-                    combined = f"{name_attr} {id_attr} {placeholder_attr} {label_text} {aria_label}"
-
-                    if type_attr == "file" and resume_path and os.path.exists(resume_path):
-                        if any(k in combined for k in ("resume", "cv", "attach")) or type_attr == "file":
-                            await inp.set_input_files(resume_path)
-                            filled_fields += 1
-                    elif "first" in combined and "name" in combined and first_name:
-                        await inp.fill(first_name)
-                        filled_fields += 1
-                    elif "last" in combined and "name" in combined and last_name:
-                        await inp.fill(last_name)
-                        filled_fields += 1
-                    elif ("name" in combined or "full_name" in combined) and not ("first" in combined or "last" in combined or "company" in combined) and full_name:
-                        await inp.fill(full_name)
-                        filled_fields += 1
-                    elif (type_attr == "email" or "email" in combined) and candidate_info.get("email"):
-                        await inp.fill(candidate_info["email"])
-                        filled_fields += 1
-                    elif (type_attr == "tel" or "phone" in combined or "mobile" in combined) and candidate_info.get("phone"):
-                        await inp.fill(candidate_info["phone"])
-                        filled_fields += 1
-                    elif "linkedin" in combined and candidate_info.get("linkedin"):
-                        await inp.fill(candidate_info["linkedin"])
-                        filled_fields += 1
-                    elif "github" in combined and candidate_info.get("github"):
-                        await inp.fill(candidate_info["github"])
-                        filled_fields += 1
-                    elif ("website" in combined or "portfolio" in combined) and candidate_info.get("portfolio"):
-                        await inp.fill(candidate_info["portfolio"])
-                        filled_fields += 1
-
-                textareas = await page.query_selector_all("textarea")
-                for ta in textareas:
-                    if not await ta.is_visible():
-                        continue
-                    name_attr = (await ta.get_attribute("name") or "").lower()
-                    id_attr = (await ta.get_attribute("id") or "").lower()
-                    placeholder_attr = (await ta.get_attribute("placeholder") or "").lower()
-                    combined = f"{name_attr} {id_attr} {placeholder_attr}"
-                    if ("cover" in combined or "letter" in combined or "note" in combined or "why" in combined) and cover_letter_content:
-                        await ta.fill(cover_letter_content)
-                        filled_fields += 1
-
-                screenshot_filename = f"{uuid.uuid4()}.png"
-                screenshot_path = os.path.join(self.screenshot_dir, screenshot_filename)
-                await page.screenshot(path=screenshot_path, full_page=False)
-                result["screenshot_path"] = f"/uploads/screenshots/{screenshot_filename}"
-
-                submit_selectors = [
-                    "#submit_app",
-                    "#submit-button",
-                    "button[type='submit']",
-                    "input[type='submit']",
-                    "button:has-text('Submit Application')",
-                    "button:has-text('Submit')",
-                ]
-
-                submit_btn = None
-                for sel in submit_selectors:
-                    candidate_btn = await page.query_selector(sel)
-                    if candidate_btn and await candidate_btn.is_visible():
-                        submit_btn = candidate_btn
-                        break
-
-                if not submit_btn:
-                    result["success"] = False
-                    result["error_message"] = (
-                        f"Filled {filled_fields} field(s), but no visible submit button was detected on {application_url}."
-                    )
-                    return result
-
-                if filled_fields == 0:
-                    result["success"] = False
-                    result["error_message"] = "No fillable application form fields found on target page."
-                    return result
-
-                await page.wait_for_timeout(800)
-                await submit_btn.click()
-                await page.wait_for_timeout(2500)
-                await page.screenshot(path=screenshot_path, full_page=False)
-
-                result["success"] = True
+                scope = page
+                if linkedin:
+                    # LinkedIn listings are not application forms: open Easy Apply first.
+                    easy = await self._visible(page, 'button.jobs-apply-button:has-text("Easy Apply"), button:has-text("Easy Apply")')
+                    if not easy:
+                        external = await self._visible(page, 'a.jobs-apply-button, a:has-text("Apply")')
+                        if external:
+                            target = await external.get_attribute('href')
+                            result['handoff_url'] = handoff_url(target or '') or result['handoff_url']
+                        result['error_message'] = 'This listing uses an employer website or has no available Easy Apply form. Open the application page to continue.'
+                        return result
+                    await easy.click()
+                    scope = page.locator('.jobs-easy-apply-modal, [role="dialog"]').first
+                    await scope.wait_for(state='visible', timeout=10000)
+                else:
+                    trigger = await self._visible(page, 'a:has-text("Apply for this job"), button:has-text("Apply for this job"), button:has-text("Apply now")')
+                    if trigger:
+                        await trigger.click()
+                        await page.wait_for_timeout(700)
+                for step in range(1, 9):
+                    report_progress('filling', f'Preparing application details · step {step}')
+                    filled = await self._fill_known_fields(scope, candidate_info, resume_path, cover_letter_content)
+                    filename = f'{uuid.uuid4()}.png'
+                    screenshot = os.path.join(self.screenshot_dir, filename)
+                    await page.screenshot(path=screenshot)
+                    result['screenshot_path'] = f'/uploads/screenshots/{filename}'
+                    if await self._needs_answers(scope):
+                        result['error_message'] = 'Required answers or a document need your review. Open the application page to complete them; no application was submitted.'
+                        return result
+                    if linkedin:
+                        submit = await self._visible(scope, 'button[aria-label="Submit application"], button:has-text("Submit application")')
+                    else:
+                        submit = await self._visible(scope, 'button[type="submit"], input[type="submit"], #submit_app, #submit-button')
+                    if submit:
+                        # Avoid submitting a listing/search form that has no candidate fields.
+                        if not linkedin and not filled:
+                            result['error_message'] = 'No supported candidate form was found. Open the application page to continue.'
+                            return result
+                        report_progress('submitting', 'Submitting the completed application')
+                        submitted = True
+                        await submit.click()
+                        report_progress('verifying', 'Checking the application confirmation')
+                        for _ in range(12):
+                            notices = await page.locator('h1, h2, h3, [role="status"], [role="alert"]').all_text_contents()
+                            if any(confirmed_submission(text) for text in notices):
+                                await page.screenshot(path=screenshot)
+                                result.update(success=True, status='submitted_verified', action_required=False, error_message=None)
+                                return result
+                            await page.wait_for_timeout(500)
+                        if await self._needs_answers(page):
+                            result['error_message'] = 'The portal rejected or needs more answers. Review the form before trying again.'
+                            submitted = False
+                            return result
+                        result.update(status='submission_unknown', action_required=True,
+                                      error_message='Submission was attempted but no confirmation was found. Check the portal before retrying to avoid duplicates.')
+                        return result
+                    next_button = await self._visible(scope, 'button[aria-label="Continue to next step"], button[aria-label="Review your application"], button:has-text("Next"), button:has-text("Review")') if linkedin else None
+                    if not next_button:
+                        result['error_message'] = 'This application step needs manual review. Open the application page to continue; no application was submitted.'
+                        return result
+                    await next_button.click()
+                    await page.wait_for_timeout(700)
+                result['error_message'] = 'The application has additional steps that need manual review.'
                 return result
-
-            except Exception as e:
-                logger.error(f"Playwright automation failed: {e}", exc_info=True)
-                result["success"] = False
-                result["error_message"] = str(e)
+            except Exception:
+                logger.exception('Browser application could not be completed')
+                result.update(status='submission_unknown' if submitted else 'action_required',
+                              error_message='Could not confirm submission. Check the portal before retrying.' if submitted else 'Could not open or complete this application. Open the posting to continue manually.')
                 return result
             finally:
                 if browser:
-                    try:
-                        await browser.close()
-                    except Exception:
-                        pass
+                    await browser.close()

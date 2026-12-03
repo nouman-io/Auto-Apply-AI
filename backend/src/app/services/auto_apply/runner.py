@@ -222,7 +222,7 @@ class AutoApplyBatchRunner:
                             "title": job.title,
                             "company": job.company,
                             "method": res.get("apply_method", expected_method),
-                            "status": "failed",
+                            "status": "needs_review" if res.get("action_required") else "failed",
                             "error": res.get("error", "Unknown error"),
                         })
                     if not res.get("retryable", True):

@@ -70,6 +70,7 @@ class Settings(BaseSettings):
     GOOGLE_SEARCH_CX: Optional[str] = None
 
     SEARCH_INTERVAL_HOURS: int = 6
+    SEARCH_SCHEDULER_ENABLED: bool = False
     MATCHING_THRESHOLD: float = 0.55
     DAILY_APPLY_MAX: int = 15
 

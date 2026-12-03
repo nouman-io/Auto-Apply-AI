@@ -26,7 +26,7 @@ export default function ProfilePage() {
   const [portfolioUrl, setPortfolioUrl] = useState("");
   const [jobDetails, setJobDetails] = useState("");
   const [targetRoles, setTargetRoles] = useState("Full Stack Developer, AI Engineer");
-  const [countries, setCountries] = useState<string[]>(["United States", "United Kingdom", "Germany"]);
+  const [countries, setCountries] = useState<string[]>([]);
   const [workMode, setWorkMode] = useState(WORK_MODE_OPTIONS[0]);
   const [expLevel, setExpLevel] = useState(EXPERIENCE_LEVEL_OPTIONS[1]);
   const [dailyLimit, setDailyLimit] = useState(DAILY_APPLY_MAX);
@@ -55,7 +55,7 @@ export default function ProfilePage() {
       setPortfolioUrl(s.portfolio_url || "");
       setJobDetails(s.job_details || "");
       if (s.target_roles?.length) setTargetRoles(s.target_roles.join(", "));
-      if (s.target_countries?.length) setCountries(s.target_countries);
+      setCountries(s.target_countries || []);
       if (s.work_mode_preference) setWorkMode(s.work_mode_preference);
       if (s.experience_level) setExpLevel(s.experience_level);
       if (s.daily_apply_limit) setDailyLimit(s.daily_apply_limit);

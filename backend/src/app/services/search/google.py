@@ -84,7 +84,7 @@ class GoogleJobsProvider(BaseSearchProvider):
                     results.append({
                         "title": title,
                         "company": job.get("company_name", "Company"),
-                        "location": job.get("location", country.upper()),
+                        "location": job.get("location", ""),
                         "country": (country or "us").lower(),
                         "description": job.get("description", title),
                         "url": apply_link,
@@ -126,7 +126,7 @@ class GoogleJobsProvider(BaseSearchProvider):
                         results.append({
                             "title": title.split(" - ")[0].strip(),
                             "company": item.get("displayLink", "Google Search"),
-                            "location": country.upper(),
+                            "location": "",
                             "country": (country or "us").lower(),
                             "description": snippet,
                             "url": link,
@@ -191,7 +191,7 @@ class GoogleJobsProvider(BaseSearchProvider):
                     results.append({
                         "title": text[:120],
                         "company": "Google",
-                        "location": country.upper(),
+                        "location": "",
                         "country": (country or "us").lower(),
                         "description": card_text[:1500],
                         "url": full_url,

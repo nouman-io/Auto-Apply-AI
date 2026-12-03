@@ -14,6 +14,7 @@ export const ALL_WORLD_COUNTRIES = [
   "United States", "Canada", "United Kingdom", "Germany", "Netherlands",
   "Switzerland", "Sweden", "Australia", "Singapore", "United Arab Emirates",
   "France", "Ireland", "Poland", "India", "Pakistan", "Japan",
+  "Saudi Arabia", "New Zealand", "Denmark", "Norway", "Finland",
 ];
 
 export const SALARY_RANGE_OPTIONS = [

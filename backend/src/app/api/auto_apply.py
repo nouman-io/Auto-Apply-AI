@@ -7,7 +7,9 @@ from sqlalchemy.orm import Session
 
 from src.app.core.config import settings
 from src.app.core.security import get_current_user
-from src.app.db.database import get_db
+from src.app.db.database import get_db, SessionLocal
+from src.app.services.local_tasks import start_task
+from types import SimpleNamespace
 from src.app.db.models import User, Profile, UserSettings, JobFound
 from src.app.services.application.pipeline import (
     execute_job_application,
@@ -108,6 +110,15 @@ def preview_application(
     }
 
 
+@router.post("/apply-one/start", status_code=202)
+async def start_single_application(payload: ApplyRequest, current_user: User = Depends(get_current_user)):
+    user_id = current_user.id
+    async def work():
+        with SessionLocal() as db:
+            return await apply_single_job(payload, db, SimpleNamespace(id=user_id))
+    return start_task(user_id, f"apply-{payload.job_id}", work)
+
+
 @router.post("/apply-one")
 async def apply_single_job(
     payload: ApplyRequest,
@@ -137,10 +148,13 @@ async def apply_single_job(
         "gmail_message_id": res.get("gmail_message_id"),
         "screenshot_path": res.get("screenshot_path"),
         "error": res.get("error"),
+        "action_required": res.get("action_required", False),
+        "submission_unknown": res.get("submission_unknown", False),
+        "handoff_url": res.get("handoff_url"),
         "message": (
             f"Applied to {job.company} ({job.title}) via {method_label}!"
             if res.get("success")
-            else f"Apply attempt via {method_label} failed: {res.get('error', 'Unknown error')}"
+            else res.get("error") or "This application needs your review."
         ),
     }
 

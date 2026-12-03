@@ -1,19 +1,22 @@
 "use client";
 
-import React, { useState, useEffect, useCallback, useMemo } from "react";
+import React, { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import Link from "next/link";
 import AppShell from "../components/AppShell";
 import { ApplyModal, ApplyProgressCard } from "../components/ApplyModal";
 import JobDrawer from "../components/JobDrawer";
 import SearchBasisDialog, { SearchBasis } from "../components/SearchBasisDialog";
 import { apiJson } from "../lib/api";
-import { runTask } from "../task-api";
+import AgentActivity from "../components/AgentActivity";
+import SearchConversation from "../components/SearchConversation";
+import { runTask, TaskProgress, SearchCancelledError } from "../task-api";
 import { BrandLogo, Icon } from "../lib/brand-logos";
 import { DAILY_APPLY_MAX, JOB_SOURCES } from "../constants";
 import { Job, ProfileData, WorkspaceSettings } from "../types";
 
 interface SourceScanReport {
   source: string;
+  country?: string;
   status: string;
   count: number;
   detail?: string;
@@ -32,7 +35,15 @@ export default function OpportunitiesPage() {
 
   const [loading, setLoading] = useState(true);
   const [scanning, setScanning] = useState(false);
+  const cancelRequested = useRef(false);
+  const searchCountries = useRef<string[] | null>(null);
+  const [searchSession, setSearchSession] = useState<{ basis: SearchBasis; countries: string[]; state: "running" | "completed" | "cancelled" | "error"; message?: string } | null>(null);
+  const [searchTaskId, setSearchTaskId] = useState<string | null>(null);
+  const [searchProgress, setSearchProgress] = useState<TaskProgress | null>(null);
+  const [applyProgress, setApplyProgress] = useState<TaskProgress | null>(null);
+  const [applyReview, setApplyReview] = useState<{ title: string; message: string; url: string; uncertain: boolean } | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
+  const [openingSearch, setOpeningSearch] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
   const [applyingId, setApplyingId] = useState<number | null>(null);
   const [selectedId, setSelectedId] = useState<number | null>(null);
@@ -53,7 +64,7 @@ export default function OpportunitiesPage() {
     setLoading(true);
     try {
       const [oppRes, quotaRes, statusRes, profRes, cfgRes] = await Promise.all([
-        apiJson<{ items: Job[] }>("/api/v1/search/opportunities?limit=100"),
+        apiJson<{ items: Job[] }>(`/api/v1/search/opportunities?limit=20${searchCountries.current?.length ? `&countries=${encodeURIComponent(searchCountries.current.join(","))}` : ""}`),
         apiJson<{ today_applied: number; daily_max: number }>("/api/v1/auto-apply/quota"),
         apiJson<any>("/api/v1/auto-apply/status"),
         apiJson<ProfileData>("/api/v1/resumes/profile").catch(() => null),
@@ -128,32 +139,63 @@ export default function OpportunitiesPage() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [filtered, activeJob?.id, applyOpen]);
 
-  const handleScan = async (basis: SearchBasis) => {
+  const openSearch = async () => {
+    setOpeningSearch(true);
+    try {
+      const [freshSettings, freshProfile] = await Promise.all([
+        apiJson<WorkspaceSettings>("/api/v1/users/settings"),
+        apiJson<ProfileData>("/api/v1/resumes/profile").catch(() => null),
+      ]);
+      setSettings(freshSettings);
+      setProfile(freshProfile);
+      setSearchError(null);
+      setSearchOpen(true);
+    } catch (error: unknown) {
+      notify(error instanceof Error ? error.message : "Could not load saved search preferences.", "error");
+    } finally {
+      setOpeningSearch(false);
+    }
+  };
+
+  const handleScan = async (basis: SearchBasis, countries: string[]) => {
+    cancelRequested.current = false;
+    setSearchProgress(null);
     setScanning(true);
     setSearchError(null);
+    setSearchTaskId(null);
+    setSearchOpen(false);
+    setJobs([]);
+    setSelectedId(null);
+    setSearchSession({ basis, countries, state: "running" });
     try {
       const res = await runTask<{
         message: string;
+        countries_used?: string[];
         source_status?: Record<string, SourceScanReport>;
-      }>("/api/v1/search/start", { search_basis: basis });
+      }>("/api/v1/search/start", { search_basis: basis, countries }, setSearchProgress, (id) => { setSearchTaskId(id); if (cancelRequested.current) void apiJson(`/api/v1/tasks/${id}/cancel`, { method: "POST" }).catch(() => notify("Could not confirm Stop. The search may still be running.", "error")); });
+      searchCountries.current = res.countries_used || countries;
+      setSearchSession({ basis, countries, state: "completed", message: res.message });
       if (res.source_status) setScanReport(res.source_status);
       notify(res.message);
       setSearchOpen(false);
       await loadData();
     } catch (err: unknown) {
-      setSearchError(err instanceof Error ? err.message : "Scan failed");
+      setSearchSession({ basis, countries, state: err instanceof SearchCancelledError ? "cancelled" : "error", message: err instanceof Error ? err.message : "Search failed. Try again." });
     } finally {
       setScanning(false);
     }
   };
 
   const handleApplyOne = async (job: Job) => {
+    if (applyingId !== null) return;
+    setApplyProgress(null);
+    setApplyReview(null);
     setApplyingId(job.id);
     try {
-      const res = await apiJson<{ success: boolean; message: string }>("/api/v1/auto-apply/apply-one", {
-        method: "POST",
-        body: JSON.stringify({ job_id: job.id }),
-      });
+      const res = await runTask<{ success: boolean; message: string; action_required?: boolean; submission_unknown?: boolean; handoff_url?: string }>(
+        "/api/v1/auto-apply/apply-one/start", { job_id: job.id }, setApplyProgress,
+      );
+      if (res.action_required) setApplyReview({ title: job.title, message: res.message, url: res.handoff_url || job.apply_url || job.url, uncertain: Boolean(res.submission_unknown) });
       notify(res.message, res.success ? "success" : "error");
       await loadData();
     } catch (err: unknown) {
@@ -190,8 +232,8 @@ export default function OpportunitiesPage() {
       actions={
         <div className="flex items-center gap-2">
           <button
-            onClick={() => { setSearchError(null); setSearchOpen(true); }}
-            disabled={scanning}
+            onClick={openSearch}
+            disabled={scanning || loading || openingSearch}
             className="h-8 px-3 rounded-lg border border-white/10 bg-[#12141b] hover:bg-[#171a23] text-xs font-medium text-zinc-200 inline-flex items-center gap-1.5 disabled:opacity-50"
           >
             <Icon.Refresh />
@@ -208,6 +250,16 @@ export default function OpportunitiesPage() {
       }
     >
       <div className="space-y-4">
+        {searchSession && <SearchConversation key={`${searchSession.basis}-${searchSession.countries.join(",")}-${searchTaskId || "starting"}`} basis={searchSession.basis} countries={searchSession.countries} sources={settings?.enabled_connectors || []} state={searchSession.state} message={searchSession.message} progress={searchProgress}
+          onStop={async () => { cancelRequested.current = true; if (searchTaskId) { try { await apiJson(`/api/v1/tasks/${searchTaskId}/cancel`, { method: "POST" }); } catch { notify("Could not confirm Stop. The search may still be running.", "error"); } } }}
+          onDismiss={() => setSearchSession(null)} />}
+
+        {applyingId !== null && <AgentActivity key={applyingId} mode="apply" progress={applyProgress} />}
+        {applyReview && <div role="status" className="rounded-xl border border-amber-400/20 bg-amber-400/[0.04] p-4 text-xs">
+          <div className="flex items-start justify-between gap-3"><h2 className="font-medium text-amber-200">{applyReview.uncertain ? "Check submission status" : "Continue your application"} · {applyReview.title}</h2><button onClick={() => setApplyReview(null)} aria-label="Dismiss application message" className="text-zinc-400">×</button></div>
+          <p className="mt-2 leading-relaxed text-zinc-300">{applyReview.message}</p>
+          <div className="mt-3 flex gap-4"><a href={applyReview.url} target="_blank" rel="noreferrer" className="font-medium text-sky-300 underline">{applyReview.uncertain ? "Check on job portal" : "Open application page"}</a><Link href="/plugins?open=linkedin" className="text-zinc-400 underline">LinkedIn connection</Link></div>
+        </div>}
         {/* Readiness Strip */}
         <div className="panel rounded-xl grid grid-cols-1 md:grid-cols-3 divide-y md:divide-y-0 md:divide-x divide-white/[0.06] text-xs">
           <Link href="/profile" className="px-4 py-2.5 flex items-center justify-between hover:bg-white/[0.02] transition-colors">
@@ -248,24 +300,24 @@ export default function OpportunitiesPage() {
         </div>
 
         {/* Live Source Status Strip after Scan */}
-        {scanReport && (
+        {scanReport && Object.keys(scanReport).length > 0 && !scanning && (
           <div className="panel rounded-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
             <div className="flex flex-wrap items-center gap-2">
-              <span className="text-[10px] uppercase tracking-wider text-zinc-500 font-semibold">Last Scan:</span>
-              {Object.values(scanReport).map((item) => (
+              <span className="text-[10px] uppercase tracking-wider text-zinc-500 font-semibold">Source checks:</span>
+              {Object.entries(scanReport).map(([key, item]) => (
                 <div
-                  key={item.source}
+                  key={key}
                   title={item.detail}
                   className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-white/[0.08] bg-white/[0.02]"
                 >
                   <BrandLogo id={item.source.toLowerCase()} size={12} />
-                  <span className="text-zinc-200">{item.source}</span>
+                  <span className="text-zinc-200">{item.source}{item.country ? ` · ${item.country.toUpperCase()}` : ""}</span>
                   <span
                     className={`font-mono text-[11px] ${
                       item.count > 0 ? "text-emerald-400" : item.status === "disabled" ? "text-zinc-500" : "text-amber-400"
                     }`}
                   >
-                    {item.status === "disabled" ? "off" : `+${item.count}`}
+                    {item.status === "ok" ? `${item.count} checked` : item.status === "disabled" ? "off" : ["auth_required", "auth_expired", "blocked"].includes(item.status) ? "reconnect" : item.status === "partial" ? "partial" : "unavailable"}
                   </span>
                 </div>
               ))}
@@ -338,15 +390,20 @@ export default function OpportunitiesPage() {
             </div>
             <div className="hidden lg:block lg:col-span-7 panel rounded-xl h-[540px] animate-pulse" />
           </div>
+        ) : scanning ? (
+          <div className="rounded-xl border border-white/[0.07] p-5" aria-label="Preparing search results">
+            <p className="text-xs text-zinc-400">Checking current listings before showing your shortlist</p>
+            <div className="mt-4 grid gap-3 sm:grid-cols-3">{[1, 2, 3].map((item) => <div key={item} className="motion-safe:animate-pulse rounded-lg border border-white/[0.05] bg-white/[0.015] p-4" aria-hidden="true"><div className="h-2 w-2/3 rounded bg-white/[0.08]" /><div className="mt-3 h-1.5 w-1/2 rounded bg-white/[0.04]" /></div>)}</div>
+          </div>
         ) : filtered.length === 0 ? (
           <div className="panel rounded-xl p-10 text-center space-y-3">
             <p className="text-sm font-medium text-white">
-              {activeConnectors === 0 ? "No connectors enabled yet" : "No matching jobs found"}
+              {activeConnectors === 0 ? "No connectors enabled yet" : searchSession?.state === "completed" ? "No roles passed these filters" : searchSession?.state === "cancelled" ? "Search stopped before a new shortlist was ready" : searchSession?.state === "error" ? "Current search unavailable" : "Start a focused search"}
             </p>
             <p className="text-xs text-zinc-400 max-w-md mx-auto">
               {activeConnectors === 0
                 ? "Plugins start disconnected by default. Sign in to LinkedIn / Indeed or enable Google & Greenhouse in Plugins to begin fetching jobs."
-                : "Upload your resume in Resume & Focus, configure Connectors in Plugins, and click Find Jobs to pull live listings."}
+                : searchSession?.state === "completed" ? "Try another country or source. Closed, stale, highly competitive and low-fit listings are excluded; unreported details stay labelled." : "Choose a candidate profile and countries to build a current shortlist."}
             </p>
             {activeConnectors === 0 ? (
               <Link
@@ -356,7 +413,7 @@ export default function OpportunitiesPage() {
                 Open Plugins &amp; Connectors →
               </Link>
             ) : (
-              <button onClick={() => { setSearchError(null); setSearchOpen(true); }} disabled={scanning} className="px-4 py-2 rounded-lg bg-white text-black text-xs font-semibold">
+              <button onClick={openSearch} disabled={scanning} className="px-4 py-2 rounded-lg bg-white text-black text-xs font-semibold">
                 {scanning ? "Scanning..." : "Scan Connected Sources"}
               </button>
             )}
@@ -395,6 +452,9 @@ export default function OpportunitiesPage() {
                         <div className="text-[11px] text-zinc-400 truncate">
                           <span className="text-zinc-300">{job.company}</span> · {job.location || "Remote"}
                         </div>
+                        <div className="text-[10px] text-zinc-500">
+                          {job.posted_at ? `Posted ${new Date(job.posted_at).toLocaleDateString()}` : "Posting date not reported"} · {job.applicant_count == null ? "Applicants not reported" : `${job.applicant_count} reported applicants`}
+                        </div>
                         <div className="text-[10px] font-mono text-zinc-500">
                           {hasEmail ? `Email (${job.company_email})` : "Playwright Web"}
                         </div>
@@ -413,7 +473,7 @@ export default function OpportunitiesPage() {
                         disabled={applyingId === job.id || Boolean(job.already_applied)}
                         className="h-7 px-2.5 rounded-md border border-white/15 bg-white/[0.04] hover:bg-white hover:text-black text-[11px] font-medium text-zinc-200 transition-colors disabled:opacity-40"
                       >
-                        {job.already_applied ? "Applied" : applyingId === job.id ? "..." : "Apply"}
+                        {job.already_applied ? (job.application_status === "Submission unknown" ? "Check status" : "Applied") : applyingId === job.id ? "..." : "Apply"}
                       </button>
                     </div>
                   </div>
@@ -437,7 +497,9 @@ export default function OpportunitiesPage() {
       {searchOpen && <SearchBasisDialog
         hasResume={Boolean(profile)}
         hasLinkedIn={Boolean(settings?.is_linkedin_connected)}
+        countries={settings?.target_countries || []}
         searching={scanning}
+        progress={searchProgress}
         error={searchError}
         onClose={() => setSearchOpen(false)}
         onSearch={handleScan}

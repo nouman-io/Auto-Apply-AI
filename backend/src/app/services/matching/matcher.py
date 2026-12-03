@@ -39,7 +39,7 @@ def _extract_job_detail_keywords(job_details: str, target_roles: List[str]) -> L
 
 
 class MatchingEngine:
-    async def evaluate_job_match(self, db: Session, user_id: str, job_id: int, *, candidate_profile=None, candidate_settings=None) -> dict:
+    async def evaluate_job_match(self, db: Session, user_id: str, job_id: int, *, candidate_profile=None, candidate_settings=None, allow_llm=True) -> dict:
         """
         Evaluate a job against user's resume details, projects, job details, and constraints.
         Returns {is_match, score (0.0-1.0), score_pct (0-100), reasons}.
@@ -134,7 +134,7 @@ class MatchingEngine:
         # 4. Optional LLM Semantic Evaluation (Resume Details + Projects + Job Details)
         llm_cfg = build_llm_config(user_settings)
         final_score = heuristic_score
-        if is_llm_configured(
+        if allow_llm and is_llm_configured(
             api_key=llm_cfg.get("api_key"),
             provider=llm_cfg.get("provider"),
             custom_api_base=llm_cfg.get("custom_api_base"),

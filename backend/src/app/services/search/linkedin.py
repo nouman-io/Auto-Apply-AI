@@ -16,24 +16,34 @@ except ImportError:
 
 from src.app.core.config import settings
 from src.app.services.search.base import BaseSearchProvider
+from src.app.services.search.quality import COUNTRIES, applicant_count, relative_posted, location_countries
 
 logger = logging.getLogger(__name__)
 
-COUNTRY_NAMES = {
-    "us": "United States",
-    "gb": "United Kingdom",
-    "ca": "Canada",
-    "de": "Germany",
-    "nl": "Netherlands",
-    "ch": "Switzerland",
-    "se": "Sweden",
-    "au": "Australia",
-    "sg": "Singapore",
-    "ae": "United Arab Emirates",
-    "in": "India",
-    "pk": "Pakistan",
-    "fr": "France",
-}
+COUNTRY_NAMES = COUNTRIES
+
+
+def listing_quality(markup, location):
+    soup = BeautifulSoup(markup, "html.parser")
+    panel = soup.select_one('.jobs-search__job-details--container, .job-view-layout') or soup
+    header = panel.select_one('.job-details-jobs-unified-top-card__primary-description-container, .jobs-unified-top-card__subtitle-primary-grouping')
+    text = (header or panel).get_text(' ', strip=True)
+    closed = bool(re.search(r'no longer accepting applications|job is no longer available|position has been filled|job has expired', panel.get_text(' ', strip=True), re.I))
+    posted = relative_posted(text)
+    expires = None
+    for node in soup.select('script[type="application/ld+json"]'):
+        try:
+            import json
+            payload = json.loads(node.string or '{}')
+            entries = payload if isinstance(payload, list) else [payload]
+            for entry in entries:
+                if isinstance(entry, dict) and entry.get('@type') == 'JobPosting':
+                    posted = relative_posted(entry.get('datePosted')) or posted
+                    expires = entry.get('validThrough')
+        except (ValueError, TypeError):
+            continue
+    return {'closed': closed, 'posted_at': posted, 'expires_at': expires,
+            'applicants': applicant_count(text), 'countries': location_countries(location)}
 
 
 class LinkedInProvider(BaseSearchProvider):
@@ -70,7 +80,7 @@ class LinkedInProvider(BaseSearchProvider):
     ) -> Optional[List[Dict]]:
         search_url = (
             f"https://www.linkedin.com/jobs/search/"
-            f"?keywords={quote_plus(query)}&location={quote_plus(location)}&f_TPR=r604800"
+            f"?keywords={quote_plus(query)}&location={quote_plus(location)}&f_TPR=r604800&sortBy=DD"
         )
         results: List[Dict] = []
         async with async_playwright() as p:
@@ -86,7 +96,7 @@ class LinkedInProvider(BaseSearchProvider):
                 )
                 page = await context.new_page()
                 await page.goto(search_url, timeout=settings.PLAYWRIGHT_TIMEOUT, wait_until="domcontentloaded")
-                await page.wait_for_timeout(2500)
+                await page.wait_for_timeout(500)
 
                 cur_url = (page.url or "").lower()
                 if "/login" in cur_url or "uas/login" in cur_url:
@@ -107,6 +117,10 @@ class LinkedInProvider(BaseSearchProvider):
                     return []
 
                 cards = page.locator("li[data-occludable-job-id], div.job-card-container[data-job-id]")
+                try:
+                    await cards.first.wait_for(state="attached", timeout=5000)
+                except Exception:
+                    pass
                 card_count = min(await cards.count(), limit)
                 for i in range(card_count):
                     card = cards.nth(i)
@@ -122,7 +136,7 @@ class LinkedInProvider(BaseSearchProvider):
                         comp_loc = card.locator(".artdeco-entity-lockup__subtitle, .job-card-container__primary-description").first
                         company = (await comp_loc.inner_text(timeout=1500) or "Company").strip() if await comp_loc.count() > 0 else "Company"
                         meta_loc = card.locator(".job-card-container__metadata-wrapper li, .artdeco-entity-lockup__caption").first
-                        loc_text = (await meta_loc.inner_text(timeout=1500) or location).strip() if await meta_loc.count() > 0 else location
+                        loc_text = (await meta_loc.inner_text(timeout=1500) or "").strip() if await meta_loc.count() > 0 else ""
 
                         # Click card so authenticated LinkedIn renders full description & apply target
                         await card.click(timeout=2000)
@@ -145,7 +159,7 @@ class LinkedInProvider(BaseSearchProvider):
                             "salary": None,
                             "opportunity_type": "internship" if "intern" in title.lower() else "job",
                             "source": self.source_name,
-                            "raw_data": {"linkedin_url": job_url, "authenticated": True},
+                            "raw_data": {"linkedin_url": job_url, "authenticated": True, "search_quality": listing_quality(await page.content(), loc_text)},
                         })
                     except Exception:
                         continue

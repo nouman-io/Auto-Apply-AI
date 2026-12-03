@@ -2,7 +2,7 @@ import asyncio
 import logging
 from src.app.db.database import SessionLocal
 from src.app.core.config import settings
-from src.app.core.security import DEFAULT_WORKSPACE_USER_ID
+from src.app.db.models import UserSettings, Profile
 from src.app.services.search.aggregator import SearchAggregator
 
 logger = logging.getLogger(__name__)
@@ -13,6 +13,8 @@ _shutdown_event = asyncio.Event()
 
 async def start_search_scheduler():
     global _scheduler_task
+    if not settings.SEARCH_SCHEDULER_ENABLED:
+        return
     if _scheduler_task is not None:
         logger.warning("Search scheduler background task is already running.")
         return
@@ -50,11 +52,13 @@ async def run_scheduler_loop():
         db = None
         try:
             db = SessionLocal()
-            for query in ("Python Developer", "Full Stack Engineer", "AI Engineer"):
+            for preferences in db.query(UserSettings).all():
                 if _shutdown_event.is_set():
                     break
-                await aggregator.run_aggregation(db, query, user_id=DEFAULT_WORKSPACE_USER_ID)
-                await asyncio.sleep(2.0)
+                profile = db.query(Profile).filter(Profile.user_id == preferences.user_id).first()
+                if not preferences.preferred_countries or not profile or not profile.raw_resume_text:
+                    continue
+                await aggregator.run_preferences_guided_search(db, preferences.user_id, search_basis="resume")
         except Exception as e:
             logger.error(f"Scheduled background search error (non-fatal): {e}")
         finally:

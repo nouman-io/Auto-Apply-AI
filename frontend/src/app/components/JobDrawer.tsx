@@ -135,6 +135,10 @@ function InspectorContent({
         </div>
       </div>
 
+      <div className="flex flex-wrap gap-3 px-5 pb-3 text-[10px] text-zinc-500">
+        <span>{job.applicant_count == null ? "Applicants not reported" : `${job.applicant_count} reported applicants`}</span>
+        <span>{job.posted_at ? `Posted ${new Date(job.posted_at).toLocaleDateString()}` : "Posting date not reported"}</span>
+      </div>
       {/* Footer Action Bar */}
       <div className="px-5 py-3.5 border-t border-white/[0.08] bg-[#0d0f14] flex items-center justify-between gap-3 shrink-0">
         <a
@@ -152,7 +156,7 @@ function InspectorContent({
           className="h-8 px-4 rounded-lg bg-white text-black text-xs font-semibold hover:bg-zinc-200 disabled:opacity-40 transition-colors"
         >
           {job.already_applied
-            ? "Already Applied"
+            ? (job.application_status === "Submission unknown" ? "Check submission status" : "Already Applied")
             : applying
             ? "Applying..."
             : isEmail

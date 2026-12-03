@@ -6,6 +6,7 @@ from typing import List, Dict, Optional
 import httpx
 from src.app.core.config import settings
 from src.app.services.search.base import BaseSearchProvider
+from src.app.services.search.quality import location_countries
 
 logger = logging.getLogger(__name__)
 
@@ -19,20 +20,8 @@ def clean_html(text: str) -> str:
 
 
 def _infer_country_from_location(location: str, default_country: str) -> str:
-    loc = (location or "").lower()
-    if any(k in loc for k in ("united kingdom", "london", ", uk", "manchester")):
-        return "gb"
-    if any(k in loc for k in ("canada", "toronto", "vancouver", "montreal")):
-        return "ca"
-    if any(k in loc for k in ("germany", "berlin", "munich")):
-        return "de"
-    if any(k in loc for k in ("singapore",)):
-        return "sg"
-    if any(k in loc for k in ("india", "bengaluru", "bangalore", "hyderabad")):
-        return "in"
-    if any(k in loc for k in ("remote", "worldwide", "global", "united states", "san francisco", "new york", "usa", ", us")):
-        return "us"
-    return (default_country or "us").lower()
+    countries = location_countries(location)
+    return countries[0] if countries else "unknown"
 
 
 class GreenhouseProvider(BaseSearchProvider):

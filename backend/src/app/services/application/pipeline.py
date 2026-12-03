@@ -10,7 +10,8 @@ from sqlalchemy.orm import Session
 from src.app.core.config import settings
 from src.app.db.models import Application, User, Profile, UserSettings, JobFound
 from src.app.services.application.cover_letter import generate_cover_letter, append_profile_links
-from src.app.services.application.form_filler import FormFillerService
+from src.app.services.application.form_filler import FormFillerService, is_linkedin_url
+from src.app.services.local_tasks import report_progress
 from src.app.services.gmail_client import gmail_client
 from src.app.services.llm_client import build_llm_config
 from src.app.services.notification import NotificationService
@@ -63,7 +64,7 @@ def get_today_application_count(db: Session, user_id: str) -> int:
     return db.query(Application).filter(
         Application.user_id == user_id,
         Application.applied_at >= start_of_day,
-        Application.status != "Failed",
+        Application.status.notin_(["Failed", "Needs review"]),
     ).count()
 
 
@@ -85,8 +86,8 @@ def _build_candidate_info(user: User, profile: Optional[Profile], resume_path: O
     return {
         "name": (profile.full_name if profile and profile.full_name else None)
                 or parsed_contact.get("full_name")
-                or (user.email.split("@")[0] if user and user.email else "Candidate"),
-        "email": (user.email if user else None) or parsed_contact.get("extracted_email") or "",
+                or "",
+        "email": parsed_contact.get("extracted_email") or (user.email if user and not user.email.endswith(".local") else ""),
         "phone": (profile.phone if profile and profile.phone else None) or parsed_contact.get("phone") or "",
         "linkedin": (profile.other_url if profile and profile.other_url else None) or parsed_contact.get("linkedin_url") or "",
         "github": (profile.github_url if profile and profile.github_url else None) or parsed_contact.get("github_url") or "",
@@ -138,6 +139,7 @@ async def execute_job_application(
     - Otherwise (web-based portal/ATS): run Playwright form filler.
     - Persist Application record & emit user Notification so user can check the applied job.
     """
+    report_progress("checking", "Checking your resume and application limits")
     user = db.query(User).filter(User.id == user_id).first()
     profile = db.query(Profile).filter(Profile.user_id == user_id).first()
     user_settings = db.query(UserSettings).filter(UserSettings.user_id == user_id).first()
@@ -161,7 +163,9 @@ async def execute_job_application(
             "retryable": False,
         }
 
-    cover_letter = prepare_cover_letter_for_job(user, profile, user_settings, job, custom_cover_letter)
+    report_progress("preparing", "Preparing your resume and cover letter")
+    import asyncio
+    cover_letter = await asyncio.to_thread(prepare_cover_letter_for_job, user, profile, user_settings, job, custom_cover_letter)
 
     # Whiteboard decision: send email if HR email found, else use Playwright if web-based
     hr_email = job.company_email
@@ -256,7 +260,7 @@ async def execute_job_application(
     storage_state = None
     lower_url = (target_url or "").lower()
     if user_settings:
-        if "linkedin.com" in lower_url and user_settings.linkedin_session_path and os.path.exists(user_settings.linkedin_session_path):
+        if is_linkedin_url(target_url) and user_settings.linkedin_session_path and os.path.exists(user_settings.linkedin_session_path):
             storage_state = user_settings.linkedin_session_path
         elif "indeed." in lower_url and user_settings.indeed_session_path and os.path.exists(user_settings.indeed_session_path):
             storage_state = user_settings.indeed_session_path
@@ -271,6 +275,8 @@ async def execute_job_application(
     )
 
     success = bool(fill_res.get("success"))
+    action_required = bool(fill_res.get("action_required"))
+    submission_unknown = fill_res.get("status") == "submission_unknown"
     app_record = Application(
         user_id=user_id,
         job_id=job.id,
@@ -279,14 +285,14 @@ async def execute_job_application(
         company_email=hr_email,
         opportunity_type=job.opportunity_type or "job",
         apply_method="playwright",
-        status="Applied via Playwright" if success else "Failed",
+        status="Applied via Playwright" if success else ("Submission unknown" if submission_unknown else "Needs review" if action_required else "Failed"),
         url=target_url,
         screenshot_path=fill_res.get("screenshot_path"),
         cover_letter=cover_letter,
         notes=(
             f"Submitted web form via Playwright on {target_url}"
             if success
-            else f"Playwright apply failed: {fill_res.get('error_message', 'Form submission unsuccessful')}"
+            else fill_res.get("error_message", "This application needs review.")
         ),
     )
     db.add(app_record)
@@ -297,11 +303,11 @@ async def execute_job_application(
         db=db,
         user_id=user_id,
         application_id=app_record.id,
-        title=f"{'Applied' if success else 'Apply Failed'}: {job.title}",
+        title=f"{'Applied' if success else 'Review application' if action_required else 'Apply Failed'}: {job.title}",
         message=(
             f"Submitted web application via Playwright for {job.company}."
             if success
-            else f"Playwright form apply for {job.company}: {fill_res.get('error_message', 'Failed')}"
+            else fill_res.get("error_message", "This application needs review.")
         ),
         notification_type="success" if success else "error",
         apply_method="playwright",
@@ -314,5 +320,8 @@ async def execute_job_application(
         "application_id": app_record.id,
         "screenshot_path": fill_res.get("screenshot_path"),
         "error": fill_res.get("error_message") if not success else None,
-        "retryable": True,
+        "action_required": action_required,
+        "submission_unknown": submission_unknown,
+        "handoff_url": fill_res.get("handoff_url"),
+        "retryable": not action_required,
     }

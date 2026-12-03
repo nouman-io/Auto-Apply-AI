@@ -8,8 +8,9 @@ from src.app.db.database import get_db, SessionLocal
 from src.app.services.local_tasks import start_task
 from types import SimpleNamespace
 from src.app.core.security import get_current_user
-from src.app.db.models import JobFound, User, UserJobMatch, Application
+from src.app.db.models import JobFound, User, UserJobMatch, Application, UserSettings
 from src.app.services.search.aggregator import SearchAggregator
+from src.app.services.search.quality import SearchPolicy, country_codes, evidence
 from src.app.services.search.candidate import SearchBasis
 
 logger = logging.getLogger(__name__)
@@ -18,8 +19,9 @@ router = APIRouter(prefix="/search", tags=["search"])
 
 
 class TriggerSearchRequest(BaseModel):
-    search_basis: SearchBasis = Field(..., description="Choose resume or linkedin before searching.")
+    search_basis: SearchBasis = Field(..., description="Choose resume, linkedin, or both before searching.")
     query: Optional[str] = Field(None, description="Optional override query; defaults to resume details, projects, and job details.")
+    countries: Optional[list[str]] = Field(None, max_length=21, description="Explicit search countries; otherwise saved preferences are used.")
     country: Optional[str] = Field(None, description="Optional country code (e.g. us, gb, de).")
 
 
@@ -29,7 +31,7 @@ async def start_search(payload: TriggerSearchRequest, current_user: User = Depen
     async def work():
         with SessionLocal() as db:
             return await trigger_search(payload, SimpleNamespace(id=user_id), db)
-    return start_task(user_id, "search", work)
+    return start_task(user_id, "search", work, request_key=payload.model_dump_json(exclude_none=True))
 
 
 @router.post("/trigger")
@@ -50,13 +52,14 @@ async def trigger_search(
             explicit_query=payload.query,
             explicit_country=payload.country,
             search_basis=payload.search_basis,
+            selected_countries=payload.countries,
         )
-        source_names = ", ".join(result.get("source_status", {}).keys())
+        reports = result.get("source_status", {})
+        partial = any(report.get("status") != "ok" for report in reports.values())
         msg = (
-            f"Scanned {source_names}: {result['new_opportunities_found']} new jobs found, "
-            f"{result['total_scored']} jobs matched using your {payload.search_basis} profile."
-            if source_names
-            else "No job connectors are enabled yet. Connect your sources in Plugins first."
+            f"Shortlisted {result.get('shortlist_count', min(result['total_scored'], 20))} roles after checking "
+            f"{result['total_scored']} candidates. Filtered out {sum(result.get('filtered', {}).values())} listings."
+            + (" Some source checks were unavailable; results are partial." if partial else "")
         )
         return {
             "status": "success",
@@ -69,7 +72,7 @@ async def trigger_search(
         logger.error(f"Search aggregation trigger failed: {e}", exc_info=True)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to run job search: {str(e)}",
+            detail="Job search failed. Check source connections and try again.",
         )
 
 
@@ -83,9 +86,10 @@ def get_opportunities(
     limit: int = Query(50, ge=1, le=100),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
+    countries: Optional[str] = None,
 ):
     """Fetch jobs ranked by this user's resume & project match score."""
-    query = db.query(JobFound)
+    query = db.query(JobFound).join(UserJobMatch, UserJobMatch.job_id == JobFound.id).filter(UserJobMatch.user_id == current_user.id)
     if source:
         query = query.filter(JobFound.source.ilike(source))
     if opportunity_type:
@@ -95,7 +99,14 @@ def get_opportunities(
     if title:
         query = query.filter(JobFound.title.ilike(f"%{title}%"))
 
+    preferences = db.query(UserSettings).filter(UserSettings.user_id == current_user.id).first()
+    selected_values = countries.split(',') if countries else preferences.preferred_countries if preferences else []
+    if not selected_values:
+        return {"total": 0, "skip": skip, "limit": limit, "items": [], "countries_used": []}
+    selected = country_codes(selected_values)
+    policy = SearchPolicy(tuple(selected))
     jobs = query.order_by(JobFound.found_at.desc()).all()
+    jobs = [job for job in jobs if not policy.rejection(job.location, job.raw_data)]
 
     # Load per-user match scores & applied status
     user_matches = {
@@ -106,15 +117,24 @@ def get_opportunities(
         a.url
         for a in db.query(Application).filter(
             Application.user_id == current_user.id,
-            Application.status != "Failed",
+            Application.status.notin_(["Failed", "Needs review"]),
         ).all()
         if a.url
     }
 
+    application_states = {
+        app.job_id: app.status
+        for app in db.query(Application).filter(Application.user_id == current_user.id).order_by(Application.applied_at).all()
+    }
     enriched = []
     for o in jobs:
         um = user_matches.get(o.id)
-        score = um.match_score if um else o.match_score
+        if not um:
+            continue
+        quality = evidence(o.location, o.raw_data)
+        score = um.match_score
+        if (score or 0) < policy.min_match_score:
+            continue
         reasons = (um.match_reasons if um else o.match_reasons) or []
         apply_target = o.apply_url or o.url
         already_applied = (apply_target in applied_urls) or (o.url in applied_urls)
@@ -124,7 +144,7 @@ def get_opportunities(
             "title": o.title,
             "company": o.company,
             "location": o.location,
-            "country": o.country,
+            "country": next(code for code in quality["countries"] if code in selected),
             "description": o.description,
             "url": o.url,
             "apply_url": apply_target,
@@ -137,17 +157,23 @@ def get_opportunities(
             "match_score": score,
             "match_reasons": reasons,
             "already_applied": already_applied,
+            "application_status": application_states.get(o.id),
             "found_at": o.found_at,
+            "applicant_count": quality.get("applicants"),
+            "posted_at": quality.get("posted_at"),
+            "checked_at": quality.get("checked_at"),
         })
 
     # Rank according to user resume match score descending, then newest
     enriched.sort(key=lambda item: (item["match_score"] or 0), reverse=True)
+    enriched = enriched[:policy.max_results]
     total = len(enriched)
-    paged = enriched[skip: skip + limit]
+    paged = enriched[skip: skip + min(limit, policy.max_results)]
 
     return {
         "total": total,
         "skip": skip,
-        "limit": limit,
+        "limit": min(limit, policy.max_results),
         "items": paged,
+        "countries_used": selected,
     }

@@ -15,7 +15,11 @@ export interface Job {
   match_score?: number;
   match_reasons?: string[];
   already_applied?: boolean;
+  application_status?: string;
   found_at?: string;
+  applicant_count?: number | null;
+  posted_at?: string | null;
+  checked_at?: string | null;
 }
 
 export interface Application {

@@ -104,7 +104,7 @@ class IndeedProvider(BaseSearchProvider):
                         comp_el = card.locator("[data-testid='company-name']").first
                         company = (await comp_el.inner_text(timeout=1500) or "Indeed Employer").strip() if await comp_el.count() > 0 else "Indeed Employer"
                         loc_el = card.locator("[data-testid='text-location']").first
-                        loc_text = (await loc_el.inner_text(timeout=1500) or cc.upper()).strip() if await loc_el.count() > 0 else cc.upper()
+                        loc_text = (await loc_el.inner_text(timeout=1500) or "").strip() if await loc_el.count() > 0 else ""
 
                         await link.click(timeout=2000)
                         await page.wait_for_timeout(700)

@@ -1,13 +1,16 @@
 import asyncio
 import logging
 import re
+from datetime import datetime, timezone
 from typing import List, Dict, Any, Optional
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+from fastapi import HTTPException
 
 from src.app.db.models import JobFound, Profile, UserSettings, UserJobMatch
 from src.app.services.email_extractor import extract_emails_from_text, select_best_hiring_email
 from src.app.services.matching.matcher import MatchingEngine
+from src.app.services.local_tasks import report_progress
+from src.app.services.search.quality import SearchPolicy, country_codes, evidence, location_countries
 from src.app.services.search.candidate import SearchBasis, resolve_candidate
 from src.app.services.search.linkedin import LinkedInProvider
 from src.app.services.search.indeed import IndeedProvider
@@ -16,33 +19,8 @@ from src.app.services.search.greenhouse import GreenhouseProvider
 
 logger = logging.getLogger(__name__)
 
-COUNTRY_MAP = {
-    "united states": "us", "canada": "ca", "united kingdom": "gb",
-    "germany": "de", "netherlands": "nl", "switzerland": "ch",
-    "sweden": "se", "australia": "au", "singapore": "sg",
-    "united arab emirates": "ae", "saudi arabia": "sa", "japan": "jp",
-    "ireland": "ie", "france": "fr", "new zealand": "nz",
-    "denmark": "dk", "norway": "no", "finland": "fi",
-    "india": "in", "pakistan": "pk", "poland": "pl",
-}
-
-
-def _extract_country_codes(preferred_countries: Optional[List[str]]) -> List[str]:
-    if not preferred_countries:
-        return ["us"]
-    emoji_pattern = re.compile(r"[\U0001F1E6-\U0001F1FF]")
-    codes: List[str] = []
-    for raw in preferred_countries:
-        cleaned = emoji_pattern.sub("", str(raw).lower()).strip()
-        matched = False
-        for name_key, code in COUNTRY_MAP.items():
-            if name_key in cleaned or cleaned == code:
-                codes.append(code)
-                matched = True
-                break
-        if not matched and len(cleaned) == 2 and cleaned.isalpha():
-            codes.append(cleaned)
-    return list(dict.fromkeys(codes)) or ["us"]
+def _extract_country_codes(preferred_countries):
+    return country_codes(preferred_countries)
 
 
 def build_resume_guided_queries(
@@ -122,10 +100,12 @@ class SearchAggregator:
         query: str,
         country: str = "us",
         user_id: Optional[str] = None,
+        policy: Optional[SearchPolicy] = None,
     ) -> Dict[str, Any]:
         """Run LinkedIn, Indeed, Google, and Greenhouse concurrently and persist new jobs."""
         logger.info(f"Running 4-source aggregation (LinkedIn, Indeed, Google, Greenhouse) for '{query}' [{country}]")
 
+        policy = policy or SearchPolicy((country,))
         greenhouse_companies = None
         serpapi_key = None
         enabled = set()
@@ -152,21 +132,21 @@ class SearchAggregator:
         tasks = []
         if "linkedin" in enabled:
             providers.append(self.linkedin)
-            tasks.append(self.linkedin.search(query, country=country, session_path=linkedin_session))
+            tasks.append(self.linkedin.search(query, country=country, session_path=linkedin_session, limit=6))
         if "indeed" in enabled:
             providers.append(self.indeed)
-            tasks.append(self.indeed.search(query, country=country, session_path=indeed_session))
+            tasks.append(self.indeed.search(query, country=country, session_path=indeed_session, limit=6))
         if "google" in enabled:
             providers.append(self.google)
-            tasks.append(self.google.search(query, country=country, serpapi_key=serpapi_key))
+            tasks.append(self.google.search(query, country=country, serpapi_key=serpapi_key, limit=6))
         if "greenhouse" in enabled:
             providers.append(self.greenhouse)
-            tasks.append(self.greenhouse.search(query, country=country, companies=greenhouse_companies))
+            tasks.append(self.greenhouse.search(query, country=country, companies=greenhouse_companies, limit=6))
 
         if not tasks:
             return {"new_count": 0, "job_ids": [], "source_status": {}}
 
-        gathered = await asyncio.gather(*tasks, return_exceptions=True)
+        gathered = await asyncio.gather(*(asyncio.wait_for(task, timeout=20) for task in tasks), return_exceptions=True)
 
         all_opportunities: List[Dict[str, Any]] = []
         source_status: Dict[str, Dict[str, Any]] = {}
@@ -177,12 +157,13 @@ class SearchAggregator:
                     "source": provider.source_name,
                     "status": "error",
                     "count": 0,
-                    "detail": str(res),
+                    "detail": "Source timed out; other sources remain available." if isinstance(res, asyncio.TimeoutError) else "Source could not be checked.",
                 }
             else:
                 all_opportunities.extend(res)
                 source_status[provider.source_name] = dict(provider.last_status)
 
+        filtered = {}
         new_records_count = 0
         touched_job_ids: List[int] = []
         seen_urls = set()
@@ -193,8 +174,26 @@ class SearchAggregator:
                 continue
             seen_urls.add(url)
 
+            raw = dict(opp.get("raw_data") or {})
+            raw["search_quality"] = evidence(opp.get("location"), raw, datetime.now(timezone.utc).isoformat())
+            rejection = policy.rejection(opp.get("location"), raw)
+            if rejection:
+                filtered[rejection] = filtered.get(rejection, 0) + 1
+                rejected = db.query(JobFound).filter(JobFound.url == url).first()
+                if rejected:
+                    rejected.raw_data = raw
+                    rejected.location = opp.get("location")
+                    rejected.country = next(iter(raw["search_quality"]["countries"]), "unknown")
+                continue
+            actual_countries = raw["search_quality"]["countries"]
+            actual_country = next(code for code in actual_countries if code in policy.countries)
             existing = db.query(JobFound).filter(JobFound.url == url).first()
             if existing:
+                for field in ("title", "company", "location", "description", "apply_url", "salary"):
+                    if opp.get(field) is not None:
+                        setattr(existing, field, opp[field])
+                existing.country = actual_country
+                existing.raw_data = raw
                 touched_job_ids.append(existing.id)
                 continue
 
@@ -212,7 +211,7 @@ class SearchAggregator:
                 company_email=company_email,
                 extracted_emails=extracted_emails,
                 location=opp.get("location"),
-                country=(opp.get("country") or country).lower(),
+                country=actual_country,
                 description=description,
                 url=url,
                 apply_url=opp.get("apply_url") or url,
@@ -220,23 +219,19 @@ class SearchAggregator:
                 salary=opp.get("salary"),
                 source=opp.get("source") or "Greenhouse",
                 opportunity_type=opp.get("opportunity_type") or "job",
-                raw_data=opp.get("raw_data") or {},
+                raw_data=raw,
             )
             db.add(job_record)
-            try:
-                db.commit()
-                db.refresh(job_record)
-                new_records_count += 1
-                touched_job_ids.append(job_record.id)
-            except IntegrityError:
-                db.rollback()
-            except Exception as exc:
-                db.rollback()
-                logger.error(f"Failed to insert job {url}: {exc}")
+            db.flush()
+            new_records_count += 1
+            touched_job_ids.append(job_record.id)
+
+        db.commit()
 
         return {
             "new_count": new_records_count,
             "job_ids": touched_job_ids,
+            "filtered": filtered,
             "source_status": source_status,
         }
 
@@ -247,6 +242,7 @@ class SearchAggregator:
         explicit_query: Optional[str] = None,
         explicit_country: Optional[str] = None,
         search_basis: SearchBasis = "resume",
+        selected_countries: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         """
         Full whiteboard pipeline:
@@ -257,44 +253,91 @@ class SearchAggregator:
         profile = db.query(Profile).filter(Profile.user_id == user_id).first()
         user_settings = db.query(UserSettings).filter(UserSettings.user_id == user_id).first()
 
+        countries = country_codes(selected_countries if selected_countries is not None else [explicit_country] if explicit_country else user_settings.preferred_countries if user_settings else [])
+        report_progress("profile", ("Reading your resume and LinkedIn profiles" if search_basis == "both" else f"Reading your {search_basis} profile"))
         profile, matching_settings = await resolve_candidate(search_basis, profile, user_settings)
         queries = build_resume_guided_queries(profile, matching_settings, explicit_query=explicit_query)
-        if explicit_country:
-            countries = [explicit_country.lower()]
-        else:
-            countries = _extract_country_codes(user_settings.preferred_countries if user_settings else None)
-
+        if search_basis == "both" and not explicit_query and profile.headline:
+            # Keep LinkedIn in the bounded search even when saved resume roles fill the query budget.
+            queries = list(dict.fromkeys([queries[0], profile.headline, *queries[1:]]))[:4]
+        policy = SearchPolicy(tuple(countries))
         total_new = 0
-        merged_sources: Dict[str, Dict[str, Any]] = {}
-        candidate_job_ids: List[int] = []
+        merged_sources = {}
+        candidate_job_ids = []
+        filtered = {}
+        semaphore = asyncio.Semaphore(2)
+        # One focused query per country; Both keeps one query from each candidate source.
+        searches = [(country, query) for country in countries for query in queries[:2 if search_basis == "both" else 1]]
+        finished = 0
 
-        for country in countries[:2]:
-            for query in queries[:3]:
-                agg = await self.run_aggregation(db=db, query=query, country=country, user_id=user_id)
-                total_new += agg["new_count"]
-                candidate_job_ids.extend(agg["job_ids"])
-                for src, info in agg["source_status"].items():
-                    prev = merged_sources.get(src)
-                    if not prev:
-                        merged_sources[src] = dict(info)
-                    else:
-                        prev["count"] = prev.get("count", 0) + info.get("count", 0)
-                        if info.get("status") == "ok":
-                            prev["status"] = "ok"
-                            prev["detail"] = f"Collected {prev['count']} results from {src}."
+        async def discover(country, query):
+            nonlocal finished
+            async with semaphore:
+                report_progress("search", f"Searching {country.upper()} · {finished}/{len(searches)} searches checked")
+                worker = SearchAggregator()
+                try:
+                    result = await worker.run_aggregation(db=db, query=query, country=country, user_id=user_id, policy=policy)
+                    report_progress("search", f"Checked {country.upper()} · {len(result['job_ids'])} candidates, {sum(result.get('filtered', {}).values())} filtered out")
+                    return country, result
+                finally:
+                    finished += 1
 
-        # Score all jobs (new + recent) for this user so the portal ranks according to resume
+        workers = [asyncio.create_task(discover(country, query)) for country, query in searches]
+        try:
+            done, pending = await asyncio.wait(workers, timeout=40)
+        except asyncio.CancelledError:
+            for worker in workers:
+                worker.cancel()
+            await asyncio.gather(*workers, return_exceptions=True)
+            raise
+        for worker in pending:
+            worker.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        for worker in done:
+            try:
+                country, agg = worker.result()
+            except Exception:
+                logger.exception("Discovery source failed")
+                merged_sources[f"Search {len(merged_sources) + 1}"] = {"source": "Discovery", "status": "error", "count": 0, "detail": "A source could not be checked."}
+                continue
+            total_new += agg["new_count"]
+            candidate_job_ids.extend(agg["job_ids"])
+            for reason, count in agg.get("filtered", {}).items():
+                filtered[reason] = filtered.get(reason, 0) + count
+            for source, info in agg["source_status"].items():
+                merged_sources[f"{source} · {country.upper()}"] = {**info, "country": country}
+        if pending:
+            merged_sources["Time limit"] = {"source": "Discovery", "status": "partial", "count": 0, "detail": f"{len(pending)} searches exceeded the time budget. Available results are shown."}
+
+        if not merged_sources:
+            raise HTTPException(400, "Connect at least one job source in Plugins before searching.")
+        if not any(info.get("status") == "ok" for info in merged_sources.values()):
+            raise HTTPException(502, "No job source could be checked. Reconnect your sources in Plugins or try again shortly.")
+        report_progress("search", f"Discovery checked · {len(set(candidate_job_ids))} candidates, {sum(filtered.values())} filtered out")
+        # Score this search only, using deterministic matching; no per-job model requests.
         matcher = MatchingEngine()
-        jobs_to_score = db.query(JobFound).order_by(JobFound.found_at.desc()).limit(100).all()
+        jobs_to_score = db.query(JobFound).filter(JobFound.id.in_(set(candidate_job_ids))).all()
+        jobs_to_score = [job for job in jobs_to_score if not policy.rejection(job.location, job.raw_data)]
         scored_count = 0
+        shortlist_count = 0
+        # Replace this user's shortlist for the searched countries; do not mix old role searches.
+        previous_rows = db.query(JobFound.id, JobFound.location).join(UserJobMatch, UserJobMatch.job_id == JobFound.id).filter(UserJobMatch.user_id == user_id).all()
+        previous_ids = [job_id for job_id, location in previous_rows if set(location_countries(location)).intersection(countries)]
+        db.query(UserJobMatch).filter(UserJobMatch.user_id == user_id, UserJobMatch.job_id.in_(previous_ids)).delete(synchronize_session=False)
 
-        for job in jobs_to_score:
+        for index, job in enumerate(jobs_to_score, 1):
+            report_progress("matching", f"Matching opportunities · {index} of {len(jobs_to_score)}")
             eval_res = await matcher.evaluate_job_match(
                 db=db, user_id=user_id, job_id=job.id,
-                candidate_profile=profile, candidate_settings=matching_settings,
+                candidate_profile=profile, candidate_settings=matching_settings, allow_llm=False,
             )
             score_pct = eval_res["score_pct"]
-            reasons = [f"Matched using {search_basis} profile.", *eval_res["reasons"]]
+            if score_pct >= policy.min_match_score:
+                shortlist_count += 1
+            else:
+                filtered['low_match'] = filtered.get('low_match', 0) + 1
+            reasons = [("Matched using resume + LinkedIn profiles." if search_basis == "both" else f"Matched using {search_basis} profile."), *eval_res["reasons"]]
 
             existing_match = (
                 db.query(UserJobMatch)
@@ -312,8 +355,6 @@ class SearchAggregator:
                     match_reasons=reasons,
                 ))
 
-            job.match_score = score_pct
-            job.match_reasons = reasons
             scored_count += 1
 
         try:
@@ -321,12 +362,18 @@ class SearchAggregator:
         except Exception as exc:
             db.rollback()
             logger.error(f"Failed to persist job match scores: {exc}")
+            raise HTTPException(500, "Could not save the search results. Please try again.") from exc
 
+        report_progress("complete", f"Search complete · {min(shortlist_count, policy.max_results)} shortlisted")
         return {
             "new_opportunities_found": total_new,
             "total_scored": scored_count,
+            "shortlist_count": min(shortlist_count, policy.max_results),
             "search_basis": search_basis,
-            "queries_used": queries,
-            "countries_used": countries[:2],
+            "queries_used": list(dict.fromkeys(query for _, query in searches)),
+            "countries_used": countries,
+            "filtered": filtered,
+            "result_limit": policy.max_results,
+            "matching_mode": "fast",
             "source_status": merged_sources,
         }
