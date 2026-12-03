@@ -81,11 +81,11 @@ The initial audit used an isolated temporary database and did not send real emai
 | History/notifications | Models and API paths exist | End-to-end application outcome verification |
 | Frontend | TypeScript check passed | Lint reported 13 errors and 2 warnings during audit |
 | Production build | Attempted | Blocked by Google Fonts network fetch in audit environment |
-| Automated tests | Resume/LinkedIn search unit, API and browser fixture checks added | Expand coverage to submissions and production workflows |
+| Automated tests | Local regression checks were run; test files removed at maintainer request | Establish a maintained test suite before production launch |
 
 **Public deployment blockers:** authentication currently resolves a default workspace user; the authentication router is not mounted; uploaded files are public; integration secrets are stored as plain strings; browser apply marks success after clicking submit; daily quota and duplicate checks are not concurrency-safe. Batch application currently ranks all available jobs without enforcing a minimum match threshold.
 
-The scheduler currently searches three fixed technology queries. Batch execution uses process-local threads and dictionaries. These behaviors must be replaced before a dependable multi-user launch.
+The scheduler is now disabled by default; when enabled, it searches saved user countries and resume preferences. Focused discovery uses bounded source checks, metadata filters and a shortlist of up to 20 jobs. Batch execution uses process-local threads and dictionaries. These behaviors must be replaced before a dependable multi-user launch.
 
 ## 3. Capability map and ownership
 
@@ -419,7 +419,7 @@ npm --prefix frontend run lint
 npm --prefix frontend run build
 ```
 
-The audit found lint failures and a build blocked by external font fetching. These must be resolved and rerun. Resume/LinkedIn search checks and their commands are documented in [the search guide](docs/linkedin-search.md). Broader workflow test coverage remains planned.
+The audit found lint failures and a build blocked by external font fetching. These must be resolved and rerun. Resume/LinkedIn search behavior and limitations are documented in [the search guide](docs/linkedin-search.md). Test files are not currently included; maintained workflow coverage remains planned.
 
 ### Testing strategy to implement
 
